@@ -1973,8 +1973,15 @@ async function boot() {
   const st = await api.rec_status(0, 0);
   if (st.state !== "idle") { Object.assign(rec, {state: st.state, elapsed: st.elapsed, peaks: st.peaks.slice(-4000), np: st.npeaks, segs: st.segs, ns: st.nsegs, tid: st.tid}); startPolling(); paintRecNav(); }
 }
-if (window.pywebview && window.pywebview.api) boot();
-else window.addEventListener("pywebviewready", boot);
+// tell the app the interface is painted: only then the window is shown (no black rectangle)
+async function bootAndReport() {
+  try { await boot(); } catch (e) { try { api && api.js_error("boot: " + (e && e.stack || e)); } catch (_) {} }
+  requestAnimationFrame(() => requestAnimationFrame(() => { try { window.pywebview.api.ui_ready(); } catch (e) {} }));
+}
+window.addEventListener("error", (e) => { try { window.pywebview.api.js_error(String(e.message) + " @" + e.lineno); } catch (_) {} });
+window.addEventListener("unhandledrejection", (e) => { try { window.pywebview.api.js_error("promise: " + String(e.reason && e.reason.stack || e.reason)); } catch (_) {} });
+if (window.pywebview && window.pywebview.api) bootAndReport();
+else window.addEventListener("pywebviewready", bootAndReport);
 </script>
 </body>
 </html>

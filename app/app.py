@@ -155,14 +155,29 @@ class Engine:
             message_box(f"Не удалось загрузить распознавание:\n{e}\n\nПодробности в logs\\app.log")
 
     def load_english(self):
-        """Load the optional English model (if installed) into the recognizer."""
+        """Load the optional English model into the recognizer — only when a mode uses it:
+        with «Russian only» it would just hold ~2 GB of video memory."""
         if self.rec is None or self.rec.english is not None or not english.installed():
+            return
+        if self.cfg.get("lang_mode", "auto") == "ru":
             return
         try:
             self.rec.english = english.English(self.rec.device)
             self.rec.lang_mode = self.cfg.get("lang_mode", "auto")
         except Exception:
             log.exception("Английская модель не загрузилась")
+
+    def unload_english(self):
+        """Free the video memory Whisper holds."""
+        rec = self.rec
+        if rec is None or rec.english is None:
+            return
+        with rec._lock:
+            m, rec.english = rec.english, None
+        del m
+        import gc
+        gc.collect()
+        log.info("Английская модель выгружена (режим «только русский»)")
 
     def reload_model(self, name):
         def work():
@@ -245,6 +260,8 @@ class Engine:
             return
         from audio_src import Capture
         self.frames = []
+        if self.editor_on("dictation"):
+            editor.SERVER.warm()  # load it while the user is still speaking
 
         def cb(x):
             self.frames.append(x)
@@ -312,7 +329,7 @@ class Engine:
                 st = None
                 if prof:
                     st = {"prompt": mystyle.editor_prompt(prof), "fmt": lambda x: mystyle.apply(x, prof, protect)}
-                paras = [editor.edit(p, self.editor_terms(), st) for p in paras]
+                paras = [editor.edit(p, self.editor_terms(), st, wait=False, timeout=8) for p in paras]
                 log.info("Редактор (диктовка): %.2f с", time.time() - t1)
             if style == "mine":
                 paras = [mystyle.apply(p, prof, protect) for p in paras]
@@ -793,6 +810,12 @@ class Api:
     def __init__(self):
         self._window = None
         self._show_main = lambda: None
+        self._ui_up = False
+        self._engine_started = False
+        self._start_lock = threading.Lock()
+        self._gpu_fallback = False
+        self._pending = None
+        self._tray_mode = False
         self._win = WinCtl()
         self._jobs = {}
         self._queue = queue.Queue()
@@ -886,6 +909,37 @@ class Api:
         except Exception:
             log.exception("Очистка")
 
+    # ------------- startup
+    def _start_engine(self):
+        with self._start_lock:
+            if self._engine_started:
+                return
+            self._engine_started = True
+        self._engine.start()
+
+    def ui_ready(self):
+        """Called by the page once its first frame is painted: show the window, then load models."""
+        if self._ui_up:
+            return True
+        self._ui_up = True
+        log.info("Интерфейс готов")
+        try:
+            if self._pending:
+                self._pending.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if self._gpu_fallback:
+            self.save_settings({"webview_no_gpu": True})  # it helped: keep it
+            log.info("WebView2 без видеоускорения помог — оставляю так")
+        if not self._tray_mode:
+            threading.Thread(target=self._show_main, daemon=True).start()
+        threading.Timer(0.3, self._start_engine).start()
+        return True
+
+    def js_error(self, msg):
+        log.warning("Ошибка в интерфейсе: %s", str(msg)[:600])
+        return True
+
     # ------------- optional English model
     def english_status(self):
         st = english.status()
@@ -903,8 +957,13 @@ class Api:
 
     def english_mode(self, mode):
         self.save_settings({"lang_mode": mode})
-        if self._engine.rec:
-            self._engine.rec.lang_mode = mode
+        eng = self._engine
+        if eng.rec:
+            eng.rec.lang_mode = mode
+            if mode == "ru" and eng.rec.english is not None:
+                eng.unload_english()
+            elif mode != "ru":
+                threading.Thread(target=eng.load_english, daemon=True).start()
         return True
 
     def english_remove(self):
@@ -1671,13 +1730,29 @@ def main():
 
     api = Api()
     cfg = api._engine.cfg
+    # Black window guard: if the interface didn't come up last time, start WebView2 without GPU
+    # acceleration (a common cause of an empty black window with some video drivers); keep that
+    # setting once it helped.
+    pending = core.ROOT / "cache" / "ui_pending"
+    if pending.exists() and not cfg.get("webview_no_gpu"):
+        log.warning("Интерфейс в прошлый раз не загрузился — запускаю WebView2 без видеоускорения")
+        api._gpu_fallback = True
+    if cfg.get("webview_no_gpu") or getattr(api, "_gpu_fallback", False):
+        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--disable-gpu --disable-gpu-compositing"
+    try:
+        pending.parent.mkdir(exist_ok=True)
+        pending.write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+    except OSError:
+        pass
+    api._pending = pending
+    api._tray_mode = tray_mode
     if cfg.get("english_purge"):  # English model was removed while loaded: drop the package now
         english.purge_package()
         api.save_settings({"english_purge": False})
     dark = cfg.get("theme") == "dark" or (cfg.get("theme", "system") == "system" and system_dark())
     window = webview.create_window(
         "VoiceType", url=str(core.ROOT / "ui" / "index.html"), js_api=api,
-        width=1080, height=720, min_size=(760, 520), hidden=tray_mode,
+        width=1080, height=720, min_size=(760, 520), hidden=True,  # shown once the UI is painted
         frameless=True, easy_drag=False, shadow=True,
         background_color="#191919" if dark else "#FFFFFF")
     api._window = window
@@ -1730,7 +1805,16 @@ def main():
             api._win.attach(native_hwnd(win))
         except Exception:
             log.exception("hwnd")
-        api._engine.start()
+        # the window appears when the interface reports it's painted (Api.ui_ready); models start
+        # loading after that so they don't slow WebView2 down. Fallback if it never reports.
+        def fallback():
+            time.sleep(10)
+            if not api._ui_up:
+                log.warning("Интерфейс не сообщил о готовности за 10 с — показываю окно как есть")
+                api._start_engine()
+                if not tray_mode:
+                    show()
+        threading.Thread(target=fallback, daemon=True).start()
         def start_mini():
             try:
                 hwnd = native_hwnd(mini)
@@ -1741,9 +1825,6 @@ def main():
             except Exception:
                 log.exception("mini recorder")
         threading.Thread(target=start_mini, daemon=True).start()
-        if not tray_mode:
-            time.sleep(1.0)
-            show()
 
     webview.start(bind, window, storage_path=str(core.ROOT / "cache" / "webview"))
 

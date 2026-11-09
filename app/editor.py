@@ -251,6 +251,21 @@ class Server:
         except Exception:
             return False
 
+    def ready(self) -> bool:
+        """Running and answering, without starting anything."""
+        return self._alive()
+
+    def warm(self):
+        """Start loading in the background (dictation must never wait for a cold start)."""
+        if self.lock.locked() or self._alive():
+            return
+        def run():
+            try:
+                self.ensure()
+            except Exception as e:
+                log.warning("Редактор не запустился: %s", e)
+        threading.Thread(target=run, daemon=True).start()
+
     def ensure(self):
         with self.lock:
             self.last_use = time.time()
@@ -268,7 +283,9 @@ class Server:
             logf = open(ROOT / "logs" / "editor.log", "w", encoding="utf-8", errors="replace")
             self.proc = subprocess.Popen(
                 [str(exe), "-m", str(model), "--host", "127.0.0.1", "--port", str(PORT),
-                 "-ngl", "99", "-c", "8192", "-np", "1", "--no-webui"],
+                 # 3072 tokens is plenty (prompt with style examples ~1.2k + a 900-char piece + answer)
+                 # and keeps the KV cache ~0.45 GB instead of ~1.2 GB of video memory
+                 "-ngl", "99", "-c", "3072", "-np", "1", "--no-webui"],
                 cwd=str(exe.parent), env=env, stdout=logf, stderr=subprocess.STDOUT,
                 creationflags=NO_WINDOW)
             t0 = time.time()
@@ -311,13 +328,13 @@ class Server:
                 log.info("Редактор выгружен из памяти (простой)")
                 self.stop()
 
-    def chat(self, messages, max_tokens):
+    def chat(self, messages, max_tokens, timeout=180):
         self.ensure()
         body = json.dumps({"messages": messages, "temperature": 0.1, "top_p": 0.9,
                            "max_tokens": max_tokens, "stream": False}).encode("utf-8")
         req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body,
                                      headers={"Content-Type": "application/json"})
-        with LOCAL.open(req, timeout=180) as r:
+        with LOCAL.open(req, timeout=timeout) as r:
             out = json.loads(r.read().decode("utf-8"))
         self.last_use = time.time()
         return out["choices"][0]["message"]["content"]
@@ -400,15 +417,22 @@ def _split(text, limit=900):
     return out
 
 
-def edit(text: str, terms=(), style=None) -> str:
-    """Return the corrected text, or the original if the editor is missing or misbehaves."""
+def edit(text: str, terms=(), style=None, wait=True, timeout=180) -> str:
+    """Return the corrected text, or the original if the editor is missing or misbehaves.
+    wait=False (dictation): if the editor isn't loaded yet, start it in the background and return
+    the text as is right away instead of blocking for a cold start."""
     text = (text or "").strip()
     if not text or not installed():
+        return text
+    if not wait and not SERVER.ready():
+        SERVER.warm()
+        log.info("Редактор ещё загружается — фраза вставлена без правки")
         return text
     out = []
     for piece in _split(text):
         try:
-            res = SERVER.chat(_messages(piece, list(terms), style), max_tokens=int(len(piece) * 0.8) + 64).strip()
+            res = SERVER.chat(_messages(piece, list(terms), style), max_tokens=int(len(piece) * 0.8) + 64,
+                              timeout=timeout).strip()
             res = re.sub(r"^(исправленный текст|ответ)\s*:\s*", "", res, flags=re.I).strip().strip("«»\"")
             out.append(res if _sane(piece, res) else piece)
             if not _sane(piece, res):
